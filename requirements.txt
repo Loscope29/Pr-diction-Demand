@@ -2,4 +2,13 @@ pip
 pytest
 python-dotenv
 ruff
+pandas==2.2.3
+scikit-learn
+xgboost
+loguru
+fastapi
+uvicorn
+pydantic
+httpx
+streamlit
 -e .

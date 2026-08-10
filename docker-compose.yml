@@ -1,0 +1,27 @@
+version: '3.8'
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: demand_prediction_api
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: [CMD, curl, -f, http://localhost:8000/health]
+      interval: 10s
+      timeout: 30s
+      retries: 5
+    
+  streamlit:
+    build:
+      context: .
+      dockerfile: Dockerfile.streamlit
+    container_name: streamlit_container
+    ports:
+      - "8501:8501"
+    environment:
+      - API_URL=http://api:8000
+    depends_on:
+      - api

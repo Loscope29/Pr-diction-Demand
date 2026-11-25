@@ -127,7 +127,9 @@ def simulate_policies(
         actuel = evaluate_rule(
             test["Demand"], test["forecast"], coefficient_actuel, cout_rupture, cout_stockage
         )
-        recommande = evaluate_rule(test["Demand"], test["forecast"], k, cout_rupture, cout_stockage)
+        recommande = evaluate_rule(
+            test["Demand"], test["forecast"], k, cout_rupture, cout_stockage
+        )
 
         dates = pd.to_datetime(test["Date"])
         folds.append(

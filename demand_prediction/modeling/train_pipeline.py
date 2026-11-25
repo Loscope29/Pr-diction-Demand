@@ -29,9 +29,14 @@ N_FOLDS = 4
 # ---------------------------------------------------------------
 CATEGORICAL_FEATURES = ["Category", "Region", "Weather Condition", "Seasonality"]
 NUMERIC_FEATURES = [
-    "Discount", "Epidemic", "Price_gap",
-    "Demand_lag1", "Demand_lag7", "Demand_lag14",
-    "Demand_roll7_mean", "Demand_roll30_mean"
+    "Discount",
+    "Epidemic",
+    "Price_gap",
+    "Demand_lag1",
+    "Demand_lag7",
+    "Demand_lag14",
+    "Demand_roll7_mean",
+    "Demand_roll30_mean",
 ]
 ALL_FEATURES = CATEGORICAL_FEATURES + NUMERIC_FEATURES
 TARGET_COLUMN = "Demand"
@@ -93,7 +98,7 @@ def build_pipeline() -> Pipeline:
                     subsample=0.8,
                     colsample_bytree=0.8,
                     random_state=42,
-                    tree_method="hist",   # rapide sur CPU
+                    tree_method="hist",  # rapide sur CPU
                 ),
             ),
         ]
@@ -160,8 +165,13 @@ def run_walk_forward(df: pd.DataFrame) -> tuple[list[dict], pd.DataFrame]:
 
         backtest_parts.append(
             pd.DataFrame(
-                {"fold": i, "split": "test", "Date": test_fold["Date"].values,
-                 "Demand": y_test.values, "forecast": preds}
+                {
+                    "fold": i,
+                    "split": "test",
+                    "Date": test_fold["Date"].values,
+                    "Demand": y_test.values,
+                    "forecast": preds,
+                }
             )
         )
 
@@ -170,9 +180,13 @@ def run_walk_forward(df: pd.DataFrame) -> tuple[list[dict], pd.DataFrame]:
             val_pipeline.fit(val_train[ALL_FEATURES], val_train[TARGET_COLUMN])
             backtest_parts.append(
                 pd.DataFrame(
-                    {"fold": i, "split": "validation", "Date": val_fold["Date"].values,
-                     "Demand": val_fold[TARGET_COLUMN].values,
-                     "forecast": val_pipeline.predict(val_fold[ALL_FEATURES])}
+                    {
+                        "fold": i,
+                        "split": "validation",
+                        "Date": val_fold["Date"].values,
+                        "Demand": val_fold[TARGET_COLUMN].values,
+                        "forecast": val_pipeline.predict(val_fold[ALL_FEATURES]),
+                    }
                 )
             )
 

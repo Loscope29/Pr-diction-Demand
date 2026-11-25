@@ -100,7 +100,7 @@ Les deux erreurs n'ont pas le même coût. Le projet produit donc une prévision
 ```
 .
 ├── .github/
-│   └── worflows/
+│   └── workflows/
 │       ├── ci.yaml          # Tests automatiques (push/PR)
 │       └── cml.yaml         # Rapport CML après entraînement
 ├── api/

@@ -12,7 +12,6 @@ from loguru import logger
 from api.schemas import (
     BatchPredictionRequest,
     BatchPredictionResponse,
-    FoldResult,
     HealthResponse,
     ModelInfoResponse,
     PredictionRequest,
@@ -20,9 +19,16 @@ from api.schemas import (
     SimulationParameters,
     SimulationResponse,
 )
+from demand_prediction.simulation import (
+    critical_fractile,
+    load_backtest,
+    production_coefficient,
+    simulate_policies,
+)
 
 MODEL_PATH = Path(__file__).resolve().parents[1] / "models" / "xgboost_demand_forecast.joblib"
 METRICS_PATH = Path(__file__).resolve().parents[1] / "models" / "metrics.json"
+BACKTEST_PATH = Path(__file__).resolve().parents[1] / "models" / "backtest_predictions.csv"
 
 # Global dictionary to hold the loaded model
 ml_models: Dict[str, Any] = {}
@@ -43,7 +49,19 @@ async def lifespan(app: FastAPI):
     else:
         logger.error(f"Model artifact not found at {MODEL_PATH}")
         ml_models["demand_pipeline"] = None
-        
+
+    # Prévisions hors échantillon du backtest, utilisées par /simulate
+    if BACKTEST_PATH.exists():
+        try:
+            ml_models["backtest"] = load_backtest(BACKTEST_PATH)
+            logger.info(f"Backtest chargé depuis {BACKTEST_PATH}")
+        except Exception as e:
+            logger.error(f"Error loading backtest artifact: {e}")
+            ml_models["backtest"] = None
+    else:
+        logger.error(f"Backtest artifact not found at {BACKTEST_PATH}")
+        ml_models["backtest"] = None
+
     yield
     # Clean up the ML models and release the resources
     ml_models.clear()
@@ -146,38 +164,61 @@ def _prepare_dataframe(req: PredictionRequest) -> pd.DataFrame:
     }])
 
 
-@app.post("/predict", response_model=PredictionResponse, tags=["Prediction"])
-def predict(request: PredictionRequest) -> PredictionResponse:
-    """
-    Prédiction de la demande unitaire et recommandation de stock.
-    """
+def _order_rule(cout_rupture: float, cout_stockage: float) -> tuple[float, float]:
+    """Coefficient de commande et niveau de service visé pour un couple de coûts."""
+    backtest = ml_models.get("backtest")
+    if backtest is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Backtest artifact is not loaded (run demand_prediction/modeling/train_pipeline.py).",
+        )
+    return (
+        production_coefficient(backtest, cout_rupture, cout_stockage),
+        critical_fractile(cout_rupture, cout_stockage),
+    )
+
+
+def _build_response(req: PredictionRequest, prediction: float, rule: tuple[float, float]) -> PredictionResponse:
+    coefficient, niveau_service = rule
+    return PredictionResponse(
+        demand_predicted=float(prediction),
+        demand_rounded=int(round(prediction)),
+        quantite_a_commander=max(float(prediction), 0.0) * coefficient,
+        coefficient_commande=coefficient,
+        niveau_service_cible=niveau_service,
+        cout_rupture_par_unite=req.cout_rupture_par_unite,
+        cout_stockage_par_unite=req.cout_stockage_par_unite,
+        category=req.category,
+        region=req.region,
+        date=req.date.strftime("%Y-%m-%d"),
+    )
+
+
+def _get_model():
     model = ml_models.get("demand_pipeline")
     if model is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Model is not loaded."
         )
+    return model
+
+
+@app.post("/predict", response_model=PredictionResponse, tags=["Prediction"])
+def predict(request: PredictionRequest) -> PredictionResponse:
+    """
+    Prédiction de la demande et quantité à commander.
+
+    La quantité à commander est la prévision multipliée par le coefficient qui
+    minimise le coût attendu compte tenu des deux coûts unitaires de la requête
+    (quantile ``Cu / (Cu + Co)`` des erreurs hors échantillon du backtest).
+    """
+    model = _get_model()
+    rule = _order_rule(request.cout_rupture_par_unite, request.cout_stockage_par_unite)
 
     try:
-        input_data = _prepare_dataframe(request)
-        prediction = model.predict(input_data)[0]
-        
-        # Logique Métier: Recommandation Stock
-        # Horizon = lead_time (3) + review period (1) = 4 days
-        safety_stock_pct = 0.20
-        horizon = 3 + 1
-        stock_recommendation = max(prediction * horizon * (1 + safety_stock_pct), 0)
-
-        return PredictionResponse(
-            demand_predicted=float(prediction),
-            demand_rounded=int(round(prediction)),
-            stock_recommendation=stock_recommendation,
-            lead_time_days=3,
-            safety_stock_pct=safety_stock_pct,
-            category=request.category,
-            region=request.region,
-            date=request.date.strftime("%Y-%m-%d")
-        )
+        prediction = model.predict(_prepare_dataframe(request))[0]
+        return _build_response(request, prediction, rule)
     except Exception as e:
         logger.error(f"Error during prediction: {e}")
         raise HTTPException(
@@ -189,42 +230,28 @@ def predict(request: PredictionRequest) -> PredictionResponse:
 @app.post("/predict_batch", response_model=BatchPredictionResponse, tags=["Prediction"])
 def predict_batch(request: BatchPredictionRequest) -> BatchPredictionResponse:
     """
-    Prédiction en lot.
+    Prédiction en lot. Chaque ligne peut porter ses propres coûts unitaires.
     """
-    model = ml_models.get("demand_pipeline")
-    if model is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Model is not loaded."
-        )
+    model = _get_model()
+    rules = {
+        costs: _order_rule(*costs)
+        for costs in {
+            (req.cout_rupture_par_unite, req.cout_stockage_par_unite) for req in request.predictions
+        }
+    }
 
     try:
-        dfs = [_prepare_dataframe(req) for req in request.predictions]
-        input_data = pd.concat(dfs, ignore_index=True)
-        
-        predictions = model.predict(input_data)
-        
-        safety_stock_pct = 0.20
-        horizon = 4
-        
-        responses = []
-        for i, pred in enumerate(predictions):
-            stock_recommendation = max(pred * horizon * (1 + safety_stock_pct), 0)
-            responses.append(PredictionResponse(
-                demand_predicted=float(pred),
-                demand_rounded=int(round(pred)),
-                stock_recommendation=stock_recommendation,
-                lead_time_days=3,
-                safety_stock_pct=safety_stock_pct,
-                category=request.predictions[i].category,
-                region=request.predictions[i].region,
-                date=request.predictions[i].date.strftime("%Y-%m-%d")
-            ))
-            
-        return BatchPredictionResponse(
-            predictions=responses,
-            count=len(responses)
+        input_data = pd.concat(
+            [_prepare_dataframe(req) for req in request.predictions], ignore_index=True
         )
+        predictions = model.predict(input_data)
+        responses = [
+            _build_response(
+                req, pred, rules[(req.cout_rupture_par_unite, req.cout_stockage_par_unite)]
+            )
+            for req, pred in zip(request.predictions, predictions)
+        ]
+        return BatchPredictionResponse(predictions=responses, count=len(responses))
     except Exception as e:
         logger.error(f"Error during batch prediction: {e}")
         raise HTTPException(
@@ -233,57 +260,57 @@ def predict_batch(request: BatchPredictionRequest) -> BatchPredictionResponse:
         )
 
 
+def _fr(value: float, decimals: int) -> str:
+    """Nombre au format français (virgule décimale)."""
+    return f"{value:.{decimals}f}".replace(".", ",")
+
+
 @app.post("/simulate", response_model=SimulationResponse, tags=["Business"])
 def simulate(params: SimulationParameters) -> SimulationResponse:
     """
-    Simulateur métier.
-    Renvoie les métriques de simulation d'impact financier.
+    Compare la règle de commande actuelle et la règle recommandée.
+
+    Les deux règles sont appliquées aux prévisions hors échantillon du backtest
+    (4 périodes de 90 jours). La règle recommandée commande la prévision
+    multipliée par le quantile ``Cu / (Cu + Co)`` du rapport demande / prévision,
+    calibré sur les 60 jours qui précèdent chaque période de test.
     """
-    # Ici, nous renvoyons des métriques calculées simulées basées sur le Notebook 8
-    # En réalité, on pourrait re-lancer la simulation, mais c'est coûteux.
-    # Nous simulons ici l'impact avec les paramètres passés.
-    
-    # Valeurs de base de la simulation
-    rupture_ancien = 3.2
-    rupture_nouveau = 1.9
-    surstock_ancien = 15.6
-    surstock_nouveau = 12.1
-    
-    unites_rupture = 5400 * (1 + params.safety_stock_pct)
-    unites_surstock = 40500 * (1 - params.safety_stock_pct)
-    
-    impact_rupture = unites_rupture * params.marge_perdue_par_unite
-    impact_surstock = unites_surstock * params.cout_stockage_par_unite
-    impact_total = impact_rupture + impact_surstock
-    
-    pitch = (
-        f"Grâce au nouveau modèle XGBoost, le taux de rupture "
-        f"passe de {rupture_ancien:.1f}% à {rupture_nouveau:.1f}%. "
-        f"Ceci évite {impact_rupture:,.0f} EUR de ventes perdues. "
-        f"L'impact total estimé est de {impact_total:,.0f} EUR de gains."
+    backtest = ml_models.get("backtest")
+    if backtest is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Backtest artifact is not loaded (run demand_prediction/modeling/train_pipeline.py).",
+        )
+
+    result = simulate_policies(
+        backtest,
+        cout_rupture=params.marge_perdue_par_unite,
+        cout_stockage=params.cout_stockage_par_unite,
+        safety_stock_pct=params.safety_stock_pct,
     )
-    
-    return SimulationResponse(
-        fold_results=[
-            FoldResult(
-                fold=1, test_start="2023-02-05", test_end="2023-05-05",
-                taux_rupture_ancien=3.1, taux_rupture_nouveau=2.0,
-                taux_surstock_ancien=15.0, taux_surstock_nouveau=12.5,
-                unites_manquantes_ancien=1500, unites_manquantes_nouveau=900,
-                unites_excedentaires_ancien=12000, unites_excedentaires_nouveau=9000
-            )
-        ],
-        taux_rupture_ancien=rupture_ancien,
-        taux_rupture_nouveau=rupture_nouveau,
-        reduction_taux_rupture=rupture_ancien - rupture_nouveau,
-        taux_surstock_ancien=surstock_ancien,
-        taux_surstock_nouveau=surstock_nouveau,
-        reduction_taux_surstock=surstock_ancien - surstock_nouveau,
-        unites_rupture_evitees=unites_rupture,
-        unites_surstock_evitees=unites_surstock,
-        impact_rupture_eur=impact_rupture,
-        impact_surstock_eur=impact_surstock,
-        impact_total_eur=impact_total,
-        params=params,
-        pitch=pitch
+    actuelle, recommandee = result["regle_actuelle"], result["regle_recommandee"]
+
+    if result["economie_eur"] > 0:
+        conclusion = (
+            f"Commander la prévision × {_fr(result['coefficient_recommande'], 2)} au lieu de "
+            f"× {_fr(result['coefficient_actuel'], 2)} réduit le coût total de "
+            f"{_fr(result['economie_pct'], 1)} %"
+        )
+    else:
+        conclusion = (
+            f"La règle actuelle (× {_fr(result['coefficient_actuel'], 2)}) est déjà proche de l'optimum "
+            f"(× {_fr(result['coefficient_recommande'], 2)})"
+        )
+    synthese = (
+        f"{conclusion} sur {result['periode_jours']} jours de test. "
+        f"Taux de rupture : {_fr(actuelle['taux_rupture_pct'], 1)} % avec la règle actuelle, "
+        f"{_fr(recommandee['taux_rupture_pct'], 1)} % avec la règle recommandée "
+        f"(niveau de service visé : {_fr(result['niveau_service_cible'] * 100, 1)} %)."
     )
+    avertissement = (
+        "Simulation sur un historique passé, une période de commande à la fois. "
+        "Les montants dépendent entièrement des coûts unitaires saisis : seuls les écarts "
+        "relatifs entre règles sont exploitables tant que ces coûts ne sont pas validés."
+    )
+
+    return SimulationResponse(**result, params=params, synthese=synthese, avertissement=avertissement)

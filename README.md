@@ -1,10 +1,14 @@
-# 🔮 Demand Prediction — MLOps Pipeline
+# Demand Prediction — MLOps Pipeline
 
 > Prévision de la demande par segment (catégorie × région) à l'aide d'un pipeline XGBoost industrialisé — exposé via une API REST FastAPI et visualisé dans un dashboard Streamlit.
 
+**Rapport décisionnel** (direction supply chain) : [docs/rapport_decisionnel_demande.md](docs/rapport_decisionnel_demande.md)
+
+**Démarche commentée et pièges** : [docs/parcours_apprentissage.md](docs/parcours_apprentissage.md)
+
 ---
 
-## 📋 Table des matières
+## Table des matières
 
 1. [Vue d'ensemble](#vue-densemble)
 2. [Problème métier](#problème-métier)
@@ -45,7 +49,7 @@ La mauvaise anticipation de la demande engendre deux coûts majeurs :
 | **Rupture de stock** | Ventes perdues, insatisfaction client |
 | **Surstock** | Coûts de stockage, immobilisation du capital |
 
-Le modèle vise à **réduire ces deux taux simultanément** en produisant une prévision journalière fiable par segment, accompagnée d'une recommandation de réapprovisionnement (safety stock 20%, lead time 3 jours).
+Les deux erreurs n'ont pas le même coût. Le projet produit donc une prévision journalière par segment, puis une **règle de commande** qui arbitre entre le coût d'une unité manquante et celui d'une unité en trop.
 
 ---
 
@@ -107,18 +111,21 @@ Le modèle vise à **réduire ces deux taux simultanément** en produisant une p
 │   ├── interim/             # Données intermédiaires
 │   └── processed/           # Données prêtes pour le modèle
 ├── demand_prediction/
+│   ├── simulation.py        # Comparaison des règles de commande
 │   └── modeling/
 │       └── train_pipeline.py  # Entraînement du pipeline ML
 ├── models/
 │   ├── xgboost_demand_forecast.joblib  # Pipeline sérialisé
-│   └── metrics.json                    # Métriques Walk-Forward
+│   ├── metrics.json                    # Métriques Walk-Forward
+│   └── backtest_predictions.csv        # Prévisions hors échantillon (utilisées par /simulate)
 ├── notebooks/               # Notebooks de recherche (numérotés)
 ├── streamlit_app/
 │   └── app.py               # Dashboard Streamlit
 ├── tests/
 │   ├── test_api.py          # Tests endpoints FastAPI
 │   ├── test_data.py         # Tests schémas Pydantic
-│   └── test_model.py        # Tests feature engineering
+│   ├── test_model.py        # Tests feature engineering
+│   └── test_simulation.py   # Tests de la simulation des règles de commande
 ├── Dockerfile               # Image API
 ├── Dockerfile.streamlit     # Image Dashboard
 ├── docker-compose.yml       # Orchestration multi-conteneurs
@@ -171,10 +178,20 @@ XGBRegressor
 | 4 | Nov 2023 → Jan 2024 | 26.59 | 34.23 |
 | **Moyenne** | — | **26.27** | **34.29** |
 
-### Impact Métier (Simulation)
+Sur les mêmes périodes, reprendre la demande du segment la veille donne une MAE de 32,28 : le modèle réduit l'erreur de 19 %.
 
-- Réduction du taux de rupture : **3.2% → 1.9%**
-- Réduction du surstock : **15.6% → 12.1%**
+### Impact métier : la règle de commande
+
+La simulation compare, sur les prévisions hors échantillon des 4 périodes de test (360 jours), la règle actuelle (commander la prévision × 1,20) à la règle qui minimise le coût total. Celle-ci commande la prévision multipliée par le quantile `Cu / (Cu + Co)` du rapport demande / prévision, calibré sur les 60 jours qui précèdent chaque période de test.
+
+Avec les coûts de travail retenus (15 € par unité manquante, 2 € par unité en trop) :
+
+| Règle | Coefficient | Coût total simulé | Taux de rupture |
+|---|---:|---:|---:|
+| Règle actuelle | × 1,20 | 4,89 M€ | 25,9 % |
+| **Règle recommandée** | **× 1,39** | **4,17 M€** | **11,9 %** |
+
+Soit **−14,6 % de coût total**, sans modifier le modèle. Ces montants dépendent entièrement des deux coûts unitaires, qui restent à valider : le simulateur (`/simulate` et la page correspondante du dashboard) recalcule la comparaison pour n'importe quels coûts. L'analyse complète et ses limites figurent dans le [rapport décisionnel](docs/rapport_decisionnel_demande.md).
 
 ---
 
@@ -217,6 +234,7 @@ python demand_prediction/modeling/train_pipeline.py
 Produit :
 - `models/xgboost_demand_forecast.joblib` — pipeline complet sérialisé
 - `models/metrics.json` — métriques Walk-Forward
+- `models/backtest_predictions.csv` — prévisions hors échantillon (validation et test) de chaque période, utilisées par `/simulate`
 
 ### 2. Lancer l'API
 
@@ -244,9 +262,9 @@ Interface disponible sur : **http://localhost:8501**
 |---------|-------|-------------|
 | `GET` | `/health` | Statut de l'API et du modèle chargé |
 | `GET` | `/model/info` | Métadonnées du modèle (features, métriques) |
-| `POST` | `/predict` | Prédiction unitaire + recommandation de stock |
-| `POST` | `/predict_batch` | Prédiction en lot (liste de requêtes) |
-| `POST` | `/simulate` | Simulation de l'impact financier |
+| `POST` | `/predict` | Prédiction unitaire et quantité à commander selon les coûts unitaires |
+| `POST` | `/predict_batch` | Prédiction en lot (liste de requêtes, coûts propres à chaque ligne) |
+| `POST` | `/simulate` | Comparaison de la règle de commande actuelle et de la règle recommandée, selon les coûts saisis |
 
 ### Exemple `/predict`
 
@@ -266,23 +284,32 @@ curl -X POST http://localhost:8000/predict \
     "demand_lag7": 115.0,
     "demand_lag14": 118.0,
     "demand_roll7_mean": 117.5,
-    "demand_roll30_mean": 119.2
+    "demand_roll30_mean": 119.2,
+    "cout_rupture_par_unite": 15.0,
+    "cout_stockage_par_unite": 2.0
   }'
 ```
+
+Les deux coûts unitaires sont facultatifs (15 € et 2 € par défaut).
 
 **Réponse :**
 ```json
 {
-  "demand_predicted": 118.73,
-  "demand_rounded": 119,
-  "stock_recommendation": 571.4,
-  "lead_time_days": 3,
-  "safety_stock_pct": 0.2,
+  "demand_predicted": 136.25,
+  "demand_rounded": 136,
+  "quantite_a_commander": 189.08,
+  "coefficient_commande": 1.388,
+  "niveau_service_cible": 0.882,
+  "cout_rupture_par_unite": 15.0,
+  "cout_stockage_par_unite": 2.0,
+  "model_version": "xgboost_demand_forecast_v1",
   "category": "Groceries",
   "region": "North",
   "date": "2024-06-15"
 }
 ```
+
+`quantite_a_commander` couvre la demande de la date prévue : c'est la prévision multipliée par le coefficient qui minimise le coût attendu, soit le quantile `Cu / (Cu + Co)` du rapport demande / prévision observé sur les périodes de test du backtest. Plus une rupture coûte cher par rapport à une unité en trop, plus le coefficient est élevé (× 1,21 pour un rapport de 3, × 1,39 pour 15 € / 2 €, × 1,44 pour un rapport de 10).
 
 ### Exemple `/predict_batch`
 
@@ -292,6 +319,32 @@ curl -X POST http://localhost:8000/predict_batch \
   -d '{"predictions": [<requête1>, <requête2>, ...]}'
 ```
 
+### Exemple `/simulate`
+
+```bash
+curl -X POST http://localhost:8000/simulate \
+  -H "Content-Type: application/json" \
+  -d '{"marge_perdue_par_unite": 15.0, "cout_stockage_par_unite": 2.0, "safety_stock_pct": 0.20}\'
+```
+
+**Réponse (extrait) :**
+```json
+{
+  "niveau_service_cible": 0.882,
+  "coefficient_actuel": 1.2,
+  "coefficient_recommande": 1.386,
+  "regle_actuelle":    {"cout_total_eur": 4885620.5, "taux_rupture_pct": 25.87, "...": "..."},
+  "regle_recommandee": {"cout_total_eur": 4172315.1, "taux_rupture_pct": 11.90, "...": "..."},
+  "economie_pct": 14.6,
+  "periode_jours": 360,
+  "synthese": "Commander la prévision × 1,39 au lieu de × 1,20 réduit le coût total de 14,6 % sur 360 jours de test. ..."
+}
+```
+
+`/predict`, `/predict_batch` et `/simulate` renvoient `503` si `models/backtest_predictions.csv` est absent : relancer `train_pipeline.py` pour le générer.
+
+> **Limite connue** : le modèle est évalué sur la demande du jour prévu et utilise la demande de la veille en entrée. Pour une commande passée 3 jours à l'avance, cette entrée n'est pas encore connue : la précision à cet horizon reste à mesurer (voir le [rapport décisionnel](docs/rapport_decisionnel_demande.md)).
+
 ---
 
 ## Dashboard Streamlit
@@ -300,9 +353,9 @@ Le dashboard est organisé en 3 pages :
 
 | Page | Contenu |
 |------|---------|
-| 🏠 **Tableau de Bord** | KPIs métier (réduction ruptures/surstocks, impact financier) |
-| 🔮 **Prévision de Demande** | Prédiction unitaire + prédiction en lot via upload CSV |
-| 💼 **Simulateur Financier** | Simulation paramétrique de l'impact en euros |
+| **Aperçu Business** | Règle actuelle contre règle recommandée : coût, taux de rupture, détail par période de test |
+| **Prévision de Demande** | Prédiction unitaire + prédiction en lot via upload CSV |
+| **Simulateur Financier** | Même comparaison, recalculée pour les coûts unitaires et la majoration saisis |
 
 ### Prédiction en lot (CSV)
 
@@ -313,6 +366,8 @@ date, category, region, weather, seasonality, discount, epidemic,
 price_gap, demand_lag1, demand_lag7, demand_lag14,
 demand_roll7_mean, demand_roll30_mean
 ```
+
+Colonnes facultatives : `cout_rupture_par_unite`, `cout_stockage_par_unite`.
 
 Le dashboard appelle `/predict_batch`, affiche les résultats et propose le téléchargement.
 
@@ -357,6 +412,7 @@ python -m pytest tests/ -v
 | API | `tests/test_api.py` | `/health`, `/predict`, `/predict_batch`, `/simulate` |
 | Schémas | `tests/test_data.py` | Validation Pydantic (champs requis, contraintes) |
 | Modèle | `tests/test_model.py` | Feature engineering (`engineer_features`) |
+| Simulation | `tests/test_simulation.py` | Coûts, fractile critique, coefficient optimal, backtest du projet |
 
 ### CI/CD GitHub Actions
 

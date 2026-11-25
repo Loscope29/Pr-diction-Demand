@@ -68,7 +68,6 @@ def fetch_simulation_metrics(params=None):
                 "marge_perdue_par_unite": 15.0,
                 "cout_stockage_par_unite": 2.0,
                 "safety_stock_pct": 0.20,
-                "lead_time_jours": 3
             }
         res = requests.post(f"{API_URL}/simulate", json=params)
         return res.json() if res.status_code == 200 else None
@@ -110,38 +109,39 @@ if page == "📊 Aperçu Business":
     
     metrics = fetch_simulation_metrics()
     if metrics:
-        st.markdown("### 🏆 Synthèse de l'impact financier")
-        st.info(metrics['pitch'])
-        
+        st.markdown("### Règle de commande : actuelle contre recommandée")
+        st.info(metrics["synthese"])
+        st.caption(metrics["avertissement"])
+
+        actuelle, recommandee = metrics["regle_actuelle"], metrics["regle_recommandee"]
         col1, col2, col3 = st.columns(3)
         with col1:
             st.markdown(f"""
             <div class='metric-card'>
-                <div class='metric-label'>Gains Financiers Totaux</div>
-                <div class='metric-value'>+ {metrics['impact_total_eur']:,.0f} €</div>
+                <div class='metric-label'>Baisse du coût total</div>
+                <div class='metric-value'>{metrics['economie_pct']:.1f} %</div>
             </div>
             """, unsafe_allow_html=True)
         with col2:
             st.markdown(f"""
             <div class='metric-card'>
-                <div class='metric-label'>Taux de Rupture (Avant -> Après)</div>
-                <div class='metric-value' style='color:#FFCA28'>{metrics['taux_rupture_ancien']:.1f}% ➔ {metrics['taux_rupture_nouveau']:.1f}%</div>
+                <div class='metric-label'>Taux de rupture (actuel → recommandé)</div>
+                <div class='metric-value' style='color:#FFCA28'>{actuelle['taux_rupture_pct']:.1f} % → {recommandee['taux_rupture_pct']:.1f} %</div>
             </div>
             """, unsafe_allow_html=True)
         with col3:
             st.markdown(f"""
             <div class='metric-card'>
-                <div class='metric-label'>Taux de Surstock (Avant -> Après)</div>
-                <div class='metric-value' style='color:#FFCA28'>{metrics['taux_surstock_ancien']:.1f}% ➔ {metrics['taux_surstock_nouveau']:.1f}%</div>
+                <div class='metric-label'>Coefficient de commande</div>
+                <div class='metric-value' style='color:#FFCA28'>× {metrics['coefficient_actuel']:.2f} → × {metrics['coefficient_recommande']:.2f}</div>
             </div>
             """, unsafe_allow_html=True)
-        
-        st.markdown("### Détails du Backtesting")
-        if metrics.get('fold_results'):
-            df_folds = pd.DataFrame(metrics['fold_results'])
-            st.dataframe(df_folds.style.highlight_min(subset=['taux_rupture_nouveau', 'taux_surstock_nouveau'], color='lightgreen'))
-            
-            st.bar_chart(df_folds[['taux_rupture_ancien', 'taux_rupture_nouveau']])
+
+        st.markdown("### Détail par période de test")
+        if metrics.get("fold_results"):
+            df_folds = pd.DataFrame(metrics["fold_results"]).set_index("fold")
+            st.dataframe(df_folds)
+            st.bar_chart(df_folds[["taux_rupture_actuel_pct", "taux_rupture_recommande_pct"]])
 
     else:
         st.warning("Impossible de récupérer les métriques depuis l'API.")
@@ -156,7 +156,10 @@ elif page == "🔮 Prévision de Demande":
     tab1, tab2 = st.tabs(["Prédiction Unitaire", "Prédiction en Lot (CSV)"])
     
     with tab1:
-        st.markdown("Utilisez ce formulaire pour obtenir la demande prévue et la quantité de réapprovisionnement.")
+        st.markdown(
+            "Utilisez ce formulaire pour obtenir la demande prévue et la quantité à commander. "
+            "La quantité dépend du coût d'une unité manquante rapporté à celui d'une unité en trop."
+        )
         with st.form("prediction_form"):
             col1, col2, col3 = st.columns(3)
             
@@ -181,6 +184,11 @@ elif page == "🔮 Prévision de Demande":
                 lag14 = st.number_input("Demande J-14", value=118.0)
                 roll7 = st.number_input("Moyenne Mobile 7J", value=117.5)
                 roll30 = st.number_input("Moyenne Mobile 30J", value=119.2)
+
+            st.subheader("Coûts unitaires")
+            cc1, cc2 = st.columns(2)
+            cout_rupture = cc1.number_input("Coût d'une unité manquante (€)", min_value=0.1, value=15.0)
+            cout_stockage = cc2.number_input("Coût d'une unité en trop (€)", min_value=0.1, value=2.0)
                 
             submitted = st.form_submit_button("Lancer la Prédiction")
             
@@ -198,7 +206,9 @@ elif page == "🔮 Prévision de Demande":
                     "demand_lag7": lag7,
                     "demand_lag14": lag14,
                     "demand_roll7_mean": roll7,
-                    "demand_roll30_mean": roll30
+                    "demand_roll30_mean": roll30,
+                    "cout_rupture_par_unite": cout_rupture,
+                    "cout_stockage_par_unite": cout_stockage,
                 }
                 
                 with st.spinner("Calcul en cours..."):
@@ -217,14 +227,20 @@ elif page == "🔮 Prévision de Demande":
                     with c2:
                         st.markdown(f"""
                         <div class='metric-card' style='text-align: center;'>
-                            <div class='metric-label'>Stock Recommandé (Safety 20%)</div>
-                            <div class='metric-value' style='font-size:48px;color:#2196F3;'>{int(result['stock_recommendation'])} unités</div>
+                            <div class='metric-label'>Quantité à commander</div>
+                            <div class='metric-value' style='font-size:48px;color:#2196F3;'>{round(result['quantite_a_commander'])} unités</div>
                         </div>
                         """, unsafe_allow_html=True)
+                    st.caption(
+                        f"Prévision × {result['coefficient_commande']:.2f} : la commande couvre la "
+                        f"demande dans {result['niveau_service_cible'] * 100:.1f} % des cas, le niveau "
+                        "qui minimise le coût total pour les coûts saisis."
+                    )
                         
     with tab2:
         st.markdown("Uploadez un fichier CSV contenant plusieurs lignes pour une prédiction en lot.")
-        st.markdown("Le fichier doit contenir les colonnes : `date, category, region, weather, seasonality, discount, epidemic, price_gap, demand_lag1, demand_lag7, demand_lag14, demand_roll7_mean, demand_roll30_mean`")
+        st.markdown("Le fichier doit contenir les colonnes : `date, category, region, weather, seasonality, discount, epidemic, price_gap, demand_lag1, demand_lag7, demand_lag14, demand_roll7_mean, demand_roll30_mean`. "
+                    "Colonnes facultatives : `cout_rupture_par_unite`, `cout_stockage_par_unite` (15 € et 2 € par défaut).")
         
         uploaded_file = st.file_uploader("Choisir un fichier CSV", type="csv")
         if uploaded_file is not None:
@@ -243,7 +259,7 @@ elif page == "🔮 Prévision de Demande":
                             st.success(f"{data['count']} prédictions effectuées !")
                             
                             results_df = pd.DataFrame(data['predictions'])
-                            st.dataframe(results_df[['date', 'category', 'region', 'demand_rounded', 'stock_recommendation']])
+                            st.dataframe(results_df[['date', 'category', 'region', 'demand_rounded', 'quantite_a_commander', 'coefficient_commande']])
                             
                             csv = results_df.to_csv(index=False).encode('utf-8')
                             st.download_button(
@@ -263,38 +279,50 @@ elif page == "🔮 Prévision de Demande":
 # ---------------------------------------------------------
 elif page == "📈 Simulateur Financier":
     st.title("Simulateur d'Impact Financier")
-    st.markdown("Ajustez les paramètres financiers pour évaluer l'impact du modèle ML sur votre rentabilité.")
+    st.markdown(
+        "Saisissez le coût d'une unité manquante et celui d'une unité en trop : le simulateur "
+        "compare la règle de commande actuelle à la règle qui minimise le coût total, sur "
+        "360 jours de backtest."
+    )
     
     col1, col2 = st.columns([1, 2])
     
     with col1:
-        st.markdown("### Paramètres Supply Chain")
-        marge = st.number_input("Marge perdue / rupture (€)", min_value=1.0, value=15.0)
-        cout = st.number_input("Coût stockage excédentaire (€)", min_value=0.1, value=2.0)
-        safety = st.slider("Stock de Sécurité (%)", 0.0, 1.0, 0.20, step=0.05)
-        lead = st.number_input("Lead Time (Jours)", min_value=1, value=3)
-        
-        simulate_btn = st.button("Relancer Simulation")
-        
+        st.markdown("### Paramètres")
+        marge = st.number_input("Coût d'une unité manquante (€)", min_value=0.1, value=15.0)
+        cout = st.number_input("Coût d'une unité en trop (€)", min_value=0.1, value=2.0)
+        safety = st.slider("Majoration actuelle de la prévision (%)", 0.0, 1.0, 0.20, step=0.05)
+
     with col2:
         params = {
             "marge_perdue_par_unite": marge,
             "cout_stockage_par_unite": cout,
             "safety_stock_pct": safety,
-            "lead_time_jours": lead
         }
-        
-        # On exécute la simulation si le bouton est cliqué, ou par défaut
         metrics = fetch_simulation_metrics(params)
-        
+
         if metrics:
-            st.markdown("### 📊 Résultats de la Simulation")
-            st.info(metrics['pitch'])
-            
+            st.markdown("### Résultats de la simulation")
+            st.info(metrics["synthese"])
+
+            actuelle, recommandee = metrics["regle_actuelle"], metrics["regle_recommandee"]
+            comparaison = pd.DataFrame(
+                {
+                    "Règle actuelle": [actuelle["coefficient"], actuelle["cout_total_eur"],
+                                       actuelle["cout_rupture_eur"], actuelle["cout_stockage_eur"],
+                                       actuelle["taux_rupture_pct"]],
+                    "Règle recommandée": [recommandee["coefficient"], recommandee["cout_total_eur"],
+                                          recommandee["cout_rupture_eur"], recommandee["cout_stockage_eur"],
+                                          recommandee["taux_rupture_pct"]],
+                },
+                index=["Coefficient appliqué à la prévision", "Coût total (€)", "Coût des ruptures (€)",
+                       "Coût du stock en trop (€)", "Taux de rupture (%)"],
+            )
+            st.dataframe(comparaison.style.format("{:,.2f}"))
+
             mc1, mc2 = st.columns(2)
-            mc1.metric("Économies sur Surstock", f"{metrics['impact_surstock_eur']:,.0f} €")
-            mc2.metric("Ventes Sauvées (Rupture)", f"{metrics['impact_rupture_eur']:,.0f} €")
-            
-            st.markdown(f"#### 💰 IMPACT TOTAL : **+ {metrics['impact_total_eur']:,.0f} €**")
+            mc1.metric("Économie sur la période", f"{metrics['economie_eur']:,.0f} €")
+            mc2.metric("Niveau de service visé", f"{metrics['niveau_service_cible'] * 100:.1f} %")
+            st.caption(metrics["avertissement"])
         else:
             st.error("Simulation impossible (API indisponible)")

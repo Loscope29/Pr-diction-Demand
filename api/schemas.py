@@ -68,6 +68,16 @@ class PredictionRequest(BaseModel):
         ..., gt=0, description="Moyenne mobile 30 jours (doit être > 0)"
     )
 
+    # ── Coûts unitaires qui fixent la quantité à commander ──
+    cout_rupture_par_unite: float = Field(
+        default=15.0, gt=0,
+        description="Coût d'une unité manquante (marge perdue en cas de rupture, EUR)"
+    )
+    cout_stockage_par_unite: float = Field(
+        default=2.0, gt=0,
+        description="Coût d'une unité commandée en trop (stockage, EUR)"
+    )
+
     @field_validator("demand_lag1", "demand_lag7", "demand_lag14",
                      "demand_roll7_mean", "demand_roll30_mean", mode="before")
     @classmethod
@@ -92,6 +102,8 @@ class PredictionRequest(BaseModel):
                 "demand_lag14": 118.0,
                 "demand_roll7_mean": 117.5,
                 "demand_roll30_mean": 119.2,
+                "cout_rupture_par_unite": 15.0,
+                "cout_stockage_par_unite": 2.0,
             }
         }
     }
@@ -114,12 +126,18 @@ class PredictionResponse(BaseModel):
     demand_predicted: float = Field(..., description="Demande prévue (unités)")
     demand_rounded: int = Field(..., description="Demande prévue arrondie")
 
-    # Recommandation stock
-    stock_recommendation: float = Field(
-        ..., description="Quantité à commander (avec safety stock 20%)"
+    # Recommandation de commande
+    quantite_a_commander: float = Field(
+        ..., description="Quantité couvrant la demande de la date prévue : prévision × coefficient"
     )
-    lead_time_days: int = Field(default=3, description="Lead time réapprovisionnement (jours)")
-    safety_stock_pct: float = Field(default=0.20, description="Stock de sécurité (%)")
+    coefficient_commande: float = Field(
+        ..., description="Coefficient appliqué à la prévision, issu des deux coûts unitaires"
+    )
+    niveau_service_cible: float = Field(
+        ..., description="Probabilité visée de couvrir la demande : Cu / (Cu + Co)"
+    )
+    cout_rupture_par_unite: float
+    cout_stockage_par_unite: float
 
     # Métadonnées
     model_version: str = Field(default="xgboost_demand_forecast_v1")
@@ -138,23 +156,19 @@ class BatchPredictionResponse(BaseModel):
 # Simulation business
 # ─────────────────────────────────────────────
 class SimulationParameters(BaseModel):
-    """Paramètres financiers pour la simulation d'impact business."""
+    """Coûts unitaires et règle de commande actuelle à évaluer."""
 
     marge_perdue_par_unite: float = Field(
         default=15.0, gt=0,
-        description="Marge perdue par unité en rupture (EUR)"
+        description="Coût d'une unité manquante (marge perdue en cas de rupture, EUR)"
     )
     cout_stockage_par_unite: float = Field(
         default=2.0, gt=0,
-        description="Coût de stockage par unité excédentaire (EUR)"
+        description="Coût d'une unité commandée en trop (stockage, EUR)"
     )
     safety_stock_pct: float = Field(
         default=0.20, ge=0.0, le=1.0,
-        description="Stock de sécurité (0.0 à 1.0)"
-    )
-    lead_time_jours: int = Field(
-        default=3, ge=1, le=30,
-        description="Lead time réapprovisionnement (jours)"
+        description="Majoration appliquée aujourd'hui à la prévision (0.20 = commande × 1,20)"
     )
 
     model_config = {
@@ -163,55 +177,56 @@ class SimulationParameters(BaseModel):
                 "marge_perdue_par_unite": 15.0,
                 "cout_stockage_par_unite": 2.0,
                 "safety_stock_pct": 0.20,
-                "lead_time_jours": 3,
             }
         }
     }
 
 
+class RuleResult(BaseModel):
+    """Résultat d'une règle de commande sur l'ensemble des périodes de test."""
+    coefficient: float = Field(..., description="Commande = prévision × coefficient")
+    cout_total_eur: float
+    cout_rupture_eur: float
+    cout_stockage_eur: float
+    taux_rupture_pct: float = Field(..., description="Part des lignes où la demande dépasse la commande (%)")
+    unites_manquantes: float
+    unites_excedentaires: float
+
+
 class FoldResult(BaseModel):
-    """Résultat d'un fold de backtesting."""
+    """Résultat d'une période de test du backtesting."""
     fold: int
     test_start: str
     test_end: str
-    taux_rupture_ancien: float
-    taux_rupture_nouveau: float
-    taux_surstock_ancien: float
-    taux_surstock_nouveau: float
-    unites_manquantes_ancien: float
-    unites_manquantes_nouveau: float
-    unites_excedentaires_ancien: float
-    unites_excedentaires_nouveau: float
+    coefficient_recommande: float
+    taux_rupture_actuel_pct: float
+    taux_rupture_recommande_pct: float
+    cout_actuel_eur: float
+    cout_recommande_eur: float
 
 
 class SimulationResponse(BaseModel):
-    """Résultat de la simulation d'impact business."""
+    """Comparaison de la règle de commande actuelle et de la règle recommandée."""
 
-    # Résultats par fold
+    niveau_service_cible: float = Field(
+        ..., description="Fractile critique Cu / (Cu + Co) visé par la règle recommandée"
+    )
+    coefficient_actuel: float
+    coefficient_recommande: float
+
+    regle_actuelle: RuleResult
+    regle_recommandee: RuleResult
+
+    economie_eur: float = Field(..., description="Baisse du coût total (positive = économie)")
+    economie_pct: float
+
     fold_results: List[FoldResult]
+    periode_jours: int
+    nombre_lignes: int
 
-    # Synthèse globale
-    taux_rupture_ancien: float
-    taux_rupture_nouveau: float
-    reduction_taux_rupture: float
-
-    taux_surstock_ancien: float
-    taux_surstock_nouveau: float
-    reduction_taux_surstock: float
-
-    unites_rupture_evitees: float
-    unites_surstock_evitees: float
-
-    # Impact financier
-    impact_rupture_eur: float
-    impact_surstock_eur: float
-    impact_total_eur: float
-
-    # Paramètres utilisés
     params: SimulationParameters
-
-    # Pitch auto-généré
-    pitch: str
+    synthese: str
+    avertissement: str
 
 
 # ─────────────────────────────────────────────

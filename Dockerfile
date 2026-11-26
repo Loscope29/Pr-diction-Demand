@@ -15,12 +15,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY pyproject.toml README.md ./
 COPY demand_prediction ./demand_prediction
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements-serve.txt .
+RUN pip install --no-cache-dir -r requirements-serve.txt
 
 COPY . .
-
-RUN python demand_prediction/modeling/train_pipeline.py
 
 EXPOSE 8000
 

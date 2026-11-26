@@ -1,3 +1,9 @@
 .vscode/
 notebooks/
 .ipynb_checkpoints/
+.git
+.github
+.env
+data/
+**/__pycache__
+**/.pytest_cache

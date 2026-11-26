@@ -11,4 +11,3 @@ uvicorn
 pydantic
 httpx
 streamlit
--e .

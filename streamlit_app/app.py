@@ -4,8 +4,22 @@ import requests
 import datetime
 import pandas as pd
 
-# API URL (assumes FastAPI is running locally on port 8000)
-API_URL = os.getenv("API_URL", "http://localhost:8000")
+
+def _resolve_api_url() -> str:
+    """URL de l'API : variable d'environnement, puis secrets Streamlit, puis local."""
+    url = os.getenv("API_URL")
+    if not url:
+        try:
+            url = st.secrets.get("API_URL")
+        except Exception:  # aucun fichier de secrets (exécution locale)
+            url = None
+    # Sans barre finale : f"{API_URL}/health" ne doit pas devenir "//health".
+    return (url or "http://localhost:8000").rstrip("/")
+
+
+API_URL = _resolve_api_url()
+# Une API mise en veille (Lambda, Container Apps) met plusieurs secondes à répondre.
+API_TIMEOUT = 30
 
 st.set_page_config(
     page_title="Demand Prediction Dashboard",
@@ -56,7 +70,7 @@ st.markdown("""
 
 def get_api_health():
     try:
-        res = requests.get(f"{API_URL}/health")
+        res = requests.get(f"{API_URL}/health", timeout=API_TIMEOUT)
         return res.json() if res.status_code == 200 else None
     except:
         return None
@@ -69,14 +83,14 @@ def fetch_simulation_metrics(params=None):
                 "cout_stockage_par_unite": 2.0,
                 "safety_stock_pct": 0.20,
             }
-        res = requests.post(f"{API_URL}/simulate", json=params)
+        res = requests.post(f"{API_URL}/simulate", json=params, timeout=API_TIMEOUT)
         return res.json() if res.status_code == 200 else None
     except:
         return None
 
 def predict_demand(payload):
     try:
-        res = requests.post(f"{API_URL}/predict", json=payload)
+        res = requests.post(f"{API_URL}/predict", json=payload, timeout=API_TIMEOUT)
         if res.status_code == 200:
             return res.json()
         else:
@@ -99,7 +113,11 @@ api_health = get_api_health()
 if api_health and api_health.get("status") == "online":
     st.sidebar.success("🟢 API en ligne")
 else:
-    st.sidebar.error("🔴 API hors ligne (Lancer uvicorn api.main:app)")
+    st.sidebar.error(f"🔴 API injoignable : {API_URL}")
+    st.sidebar.caption(
+        "En local : `uvicorn api.main:app`. En ligne : définir `API_URL` "
+        "(secrets Streamlit ou variable d'environnement) sur l'URL de l'API déployée."
+    )
 
 # ---------------------------------------------------------
 # Page 1 : Aperçu Business
@@ -252,7 +270,7 @@ elif page == "🔮 Prévision de Demande":
                     try:
                         records = df.to_dict(orient="records")
                         payload = {"predictions": records}
-                        res = requests.post(f"{API_URL}/predict_batch", json=payload)
+                        res = requests.post(f"{API_URL}/predict_batch", json=payload, timeout=API_TIMEOUT)
                         
                         if res.status_code == 200:
                             data = res.json()
